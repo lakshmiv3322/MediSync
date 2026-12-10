@@ -17,7 +17,7 @@ services:
       - key: SIMULATION_SEED
         value: "42"
       - key: CORS_ORIGINS
-        value: "*"
+        value: ""
       - key: CORS_ALLOW_CREDENTIALS
         value: "false"
       - key: LLM_RATE_LIMIT_ENABLED

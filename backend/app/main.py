@@ -63,11 +63,10 @@ def create_app() -> FastAPI:
     register_exception_handlers(application)
 
     cors_origins = settings.cors_origins_list
-    allow_wildcard = "*" in cors_origins
     application.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"] if allow_wildcard else cors_origins,
-        allow_credentials=(False if allow_wildcard else settings.cors_allow_credentials),
+        allow_origins=cors_origins,
+        allow_credentials=settings.cors_allow_credentials,
         allow_methods=["GET", "POST", "OPTIONS"],
         allow_headers=["Content-Type", "Authorization", "X-Requested-With"],
         expose_headers=[
