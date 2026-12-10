@@ -146,9 +146,9 @@ def forecast_demand_series(
             horizon_days=horizon_days,
         )
 
-    # Use up to the trailing 180 days so recent seasonal/op-regime levels dominate
-    # without spurious long-horizon drift from older monsoon spikes.
-    train_arr = arr[-180:] if len(arr) > 180 else arr
+    # Use up to the trailing 90 days (~13 seasonal weeks) so recent demand regime
+    # dominates cleanly while keeping Holt-Winters fitting fast on constrained CPUs.
+    train_arr = arr[-90:] if len(arr) > 90 else arr
 
     try:
         with warnings.catch_warnings():
@@ -159,7 +159,7 @@ def forecast_demand_series(
                 damped_trend=True,
                 seasonal="add",
                 seasonal_periods=SEASONAL_PERIOD_DAYS,
-                initialization_method="estimated",
+                initialization_method="heuristic",
             )
             fit = model.fit(optimized=True, use_brute=False)
             raw_forecast = np.asarray(fit.forecast(horizon_days), dtype=float)

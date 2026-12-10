@@ -169,18 +169,22 @@ def test_mocked_llm_accepts_grounded_and_rejects_invented_numbers(
     # A) Grounded LLM response (uses only numbers present in A/X evidence packet)
     call_counter = {"count": 0}
 
-    def grounded_mock_llm(_sys: str, _prompt: str, _schema: dict) -> str:
+    def grounded_mock_llm(_sys: str, prompt: str, _schema: dict) -> str:
         call_counter["count"] += 1
+        pkt = json.loads(prompt.split("EVIDENCE_PACKET:\n", 1)[1])
+        r = pkt["risk"]
+        fc = pkt["forecast"]
+        p0 = pkt["related_proposals"][0]
         return json.dumps(
             {
-                "headline": "Critical Medicine X deficit at Facility A (4.1 days left)",
+                "headline": f"Critical Medicine X deficit at Facility A ({r['days_of_cover_expected']} days left)",
                 "root_causes": [
-                    "Stock is only 5 units against 1.252 units/day forecast and 10-day supplier lead time."
+                    f"Stock is only {pkt['stock']['current_stock']} units against {fc['avg_daily_forecast']} units/day forecast and {pkt['medicine']['supplier_lead_time_days']}-day supplier lead time."
                 ],
                 "affected_facilities": ["Facility A (District Clinic)", "Facility B (Regional Hub)"],
-                "recommended_action": "Approve PRP-0001 to transfer 19 units from Facility B in 1.16 hours.",
-                "risk_if_ignored": "Stockout on 2026-12-15 leaves 32.56 units short over 30 days.",
-                "confidence_note": "Based on 80% forecast interval (3.5 to 4.9 days cover).",
+                "recommended_action": f"Approve {p0['proposal_id']} to transfer {p0['quantity']} units from Facility B in {p0['transit_time_hours']} hours.",
+                "risk_if_ignored": f"Stockout on {r['predicted_stockout_date']} leaves {r['units_short_30d']} units short over 30 days.",
+                "confidence_note": f"Based on 80% forecast interval ({r['days_of_cover_pessimistic']} to {r['days_of_cover_optimistic']} days cover).",
             }
         )
 
