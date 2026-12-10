@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, timedelta
+import threading
 from typing import Literal
 
 from sqlalchemy import func, select
@@ -36,6 +37,7 @@ EXPIRY_CLASS_ORDER = {"Will-Expire": 0, "At-Risk": 1, "Watch": 2, "Safe": 3}
 # Cache only historical demand forecasts (immutable for a given scenario load).
 # Stockout risk & FEFO expiry are always evaluated live from current batches/orders.
 _FORECAST_CACHE: dict[tuple[str, str, str, int], dict[tuple[str, str], DemandForecast]] = {}
+_FORECAST_LOCK = threading.Lock()
 
 
 def clear_forecast_cache() -> None:
@@ -433,41 +435,45 @@ def _load_or_compute_all_forecasts(
     db: Session,
     reference_date: date,
 ) -> dict[tuple[str, str], DemandForecast]:
-    """Fetch all historical demand series and cache their 30-day forecasts."""
+    """Fetch all historical demand series and cache their 30-day forecasts thread-safely."""
     cache_key = _get_cache_key(db, reference_date)
     if cache_key in _FORECAST_CACHE:
         return _FORECAST_CACHE[cache_key]
 
-    rows = db.execute(
-        select(
-            DailyConsumption.facility_id,
-            DailyConsumption.medicine_id,
-            DailyConsumption.quantity,
-        ).order_by(
-            DailyConsumption.facility_id,
-            DailyConsumption.medicine_id,
-            DailyConsumption.consumption_date.asc(),
-        )
-    ).all()
+    with _FORECAST_LOCK:
+        if cache_key in _FORECAST_CACHE:
+            return _FORECAST_CACHE[cache_key]
 
-    grouped: dict[tuple[str, str], list[float]] = defaultdict(list)
-    for fid, mid, qty in rows:
-        grouped[(fid, mid)].append(float(qty))
+        rows = db.execute(
+            select(
+                DailyConsumption.facility_id,
+                DailyConsumption.medicine_id,
+                DailyConsumption.quantity,
+            ).order_by(
+                DailyConsumption.facility_id,
+                DailyConsumption.medicine_id,
+                DailyConsumption.consumption_date.asc(),
+            )
+        ).all()
 
-    forecasts: dict[tuple[str, str], DemandForecast] = {}
-    for (fid, mid), hist in grouped.items():
-        forecasts[(fid, mid)] = forecast_demand_series(
-            facility_id=fid,
-            medicine_id=mid,
-            historical_quantities=hist,
-            reference_date=reference_date,
-            horizon_days=DEFAULT_HORIZON_DAYS,
-        )
+        grouped: dict[tuple[str, str], list[float]] = defaultdict(list)
+        for fid, mid, qty in rows:
+            grouped[(fid, mid)].append(float(qty))
 
-    if len(_FORECAST_CACHE) >= 4:
-        _FORECAST_CACHE.clear()
-    _FORECAST_CACHE[cache_key] = forecasts
-    return forecasts
+        forecasts: dict[tuple[str, str], DemandForecast] = {}
+        for (fid, mid), hist in grouped.items():
+            forecasts[(fid, mid)] = forecast_demand_series(
+                facility_id=fid,
+                medicine_id=mid,
+                historical_quantities=hist,
+                reference_date=reference_date,
+                horizon_days=DEFAULT_HORIZON_DAYS,
+            )
+
+        if len(_FORECAST_CACHE) >= 4:
+            _FORECAST_CACHE.clear()
+        _FORECAST_CACHE[cache_key] = forecasts
+        return forecasts
 
 
 def _evaluate_pair(

@@ -6,6 +6,7 @@ from collections import defaultdict
 from datetime import UTC, datetime
 import json
 import math
+import threading
 from typing import Any
 
 from sqlalchemy import func, select
@@ -46,12 +47,20 @@ class ProposalWorkflowError(Exception):
         self.detail = detail
 
 
+_PROPOSAL_INIT_LOCK = threading.Lock()
+
+
 def ensure_proposals_generated(db: Session) -> None:
-    """Auto-generate proposals on first access if none exist for the active scenario."""
+    """Auto-generate proposals on first access safely across concurrent requests."""
     has_run = (db.scalar(select(func.count()).select_from(OptimizationRun)) or 0) > 0
     has_props = (db.scalar(select(func.count()).select_from(TransferProposal)) or 0) > 0
-    if not has_run and not has_props:
-        generate_and_persist_proposals(db, reset_existing=True, actor="system_auto")
+    if has_run or has_props:
+        return
+    with _PROPOSAL_INIT_LOCK:
+        has_run = (db.scalar(select(func.count()).select_from(OptimizationRun)) or 0) > 0
+        has_props = (db.scalar(select(func.count()).select_from(TransferProposal)) or 0) > 0
+        if not has_run and not has_props:
+            generate_and_persist_proposals(db, reset_existing=True, actor="system_auto")
 
 
 def _serialize_proposal(

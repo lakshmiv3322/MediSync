@@ -183,7 +183,7 @@ def generate_proposal_pdf(db: Session, proposal_id: str) -> bytes:
     elements.append(Spacer(1, 10))
 
     # Signature & Dispatch Block
-    elements.append(Paragraph("Authorization & Dispatch Sign-Off", h2_style))
+    elements.append(Paragraph("Authorization &amp; Dispatch Sign-Off", h2_style))
     sig_rows = [
         ["Authorization Field", "Recorded Value / Sign-Off"],
         ["Status", proposal.status],

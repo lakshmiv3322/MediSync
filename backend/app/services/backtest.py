@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import date, timedelta
 import math
+import threading
 from typing import Any
 
 import numpy as np
@@ -23,6 +24,7 @@ from app.services.scenario_service import get_active_scenario_state
 
 BACKTEST_DAYS = 90
 _BACKTEST_CACHE: dict[tuple[str, str, str], dict[str, Any]] = {}
+_BACKTEST_LOCK = threading.Lock()
 
 
 def clear_backtest_cache() -> None:
@@ -61,6 +63,21 @@ def run_backtest_90d(db: Session) -> dict[str, Any]:
         cached = dict(_BACKTEST_CACHE[cache_key])
         cached["cached"] = True
         return cached
+
+    with _BACKTEST_LOCK:
+        if cache_key in _BACKTEST_CACHE:
+            cached = dict(_BACKTEST_CACHE[cache_key])
+            cached["cached"] = True
+            return cached
+        return _run_backtest_90d_locked(db, cache_key, scen_name, ref_date)
+
+
+def _run_backtest_90d_locked(
+    db: Session,
+    cache_key: tuple[str, str, str],
+    scen_name: str,
+    ref_date: date,
+) -> dict[str, Any]:
 
     facilities = {f.id: f for f in db.scalars(select(Facility).order_by(Facility.id)).all()}
     medicines = {m.id: m for m in db.scalars(select(Medicine).order_by(Medicine.id)).all()}

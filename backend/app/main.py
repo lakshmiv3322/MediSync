@@ -1,7 +1,9 @@
 """FastAPI entry point for MediSync."""
 
 from contextlib import asynccontextmanager
+import logging
 from pathlib import Path
+import threading
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -17,12 +19,31 @@ from app.services.scenario_service import bootstrap_default_scenario
 FRONTEND_DIST_DIR = PROJECT_ROOT / "frontend" / "dist"
 
 
+def _warm_production_caches() -> None:
+    """Warm forecast and OR-Tools proposal caches once on production boot."""
+    try:
+        from app.services.proposal_workflow import ensure_proposals_generated
+        from app.services.risk_engine import compute_network_intelligence
+
+        with SessionLocal() as warm_db:
+            compute_network_intelligence(warm_db)
+            ensure_proposals_generated(warm_db)
+    except Exception as exc:  # pragma: no cover - defensive warmup guard
+        logging.getLogger("medisync.startup").warning("Cache warmup skipped: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     """Initialize SQLite schema and bootstrap default scenario on first run."""
     init_db()
     with SessionLocal() as db:
         bootstrap_default_scenario(db)
+    if settings.app_env.lower() == "production":
+        threading.Thread(
+            target=_warm_production_caches,
+            name="medisync-cache-warmup",
+            daemon=True,
+        ).start()
     yield
 
 

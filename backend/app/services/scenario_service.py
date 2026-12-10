@@ -113,7 +113,25 @@ def load_scenario(
     if dataset.inventory_batches:
         conn.execute(InventoryBatch.__table__.insert(), dataset.inventory_batches)
     if dataset.daily_consumption:
-        conn.execute(DailyConsumption.__table__.insert(), dataset.daily_consumption)
+        if db.get_bind() is not None and db.get_bind().dialect.name == "sqlite":
+            raw_cur = conn.connection.cursor()
+            try:
+                raw_cur.executemany(
+                    "INSERT INTO daily_consumption (facility_id, medicine_id, consumption_date, quantity) VALUES (?, ?, ?, ?)",
+                    [
+                        (
+                            r["facility_id"],
+                            r["medicine_id"],
+                            r["consumption_date"].isoformat(),
+                            r["quantity"],
+                        )
+                        for r in dataset.daily_consumption
+                    ],
+                )
+            finally:
+                raw_cur.close()
+        else:
+            conn.execute(DailyConsumption.__table__.insert(), dataset.daily_consumption)
     if dataset.incoming_orders:
         conn.execute(IncomingOrder.__table__.insert(), dataset.incoming_orders)
     if dataset.transport_routes:

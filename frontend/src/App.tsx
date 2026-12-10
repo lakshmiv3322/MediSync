@@ -88,18 +88,18 @@ export default function App() {
   const refreshAll = useCallback(async (notice?: string) => {
     setError(null);
     try {
-      const [scenList, sum, facList, medList, riskList, expList, propPlan, procPlan, audits] =
-        await Promise.all([
-          api.getScenarios(),
-          api.getSummary(),
-          api.getFacilities(),
-          api.getMedicines(),
-          api.getRisks(),
-          api.getExpiry(),
-          api.getProposals(),
-          api.getProcurement(),
-          api.getAudit(),
-        ]);
+      // Warm forecasts + proposal plan sequentially before remaining reads so cold servers
+      // never spike memory/SQLite locks across 9 simultaneous requests on first boot.
+      const [scenList, sum] = await Promise.all([api.getScenarios(), api.getSummary()]);
+      const propPlan = await api.getProposals();
+      const [facList, medList, riskList, expList, procPlan, audits] = await Promise.all([
+        api.getFacilities(),
+        api.getMedicines(),
+        api.getRisks(),
+        api.getExpiry(),
+        api.getProcurement(),
+        api.getAudit(),
+      ]);
 
       setScenarios(scenList);
       setSummary(sum);
@@ -112,9 +112,11 @@ export default function App() {
       setAuditLogs(audits);
       if (notice) setLiveNotice(notice);
     } catch (err: unknown) {
-      setError(
-        err instanceof Error ? err.message : "Failed to load MediSync data from backend API."
-      );
+      const msg =
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : "Failed to load MediSync data from backend API.";
+      setError(msg);
     } finally {
       setLoading(false);
     }

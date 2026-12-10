@@ -15,11 +15,13 @@ class Base(DeclarativeBase):
 
 @event.listens_for(Engine, "connect")
 def _set_sqlite_pragma(dbapi_connection, _connection_record) -> None:
-    """Ensure SQLite enforces foreign key constraints on every connection."""
+    """Ensure SQLite enforces foreign key constraints, WAL mode, and lock timeout."""
     module_name = type(dbapi_connection).__module__
     if "sqlite3" in module_name:
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA busy_timeout=30000")
         cursor.execute("PRAGMA synchronous=NORMAL")
         cursor.close()
 
@@ -29,6 +31,7 @@ def create_engine_for_url(database_url: str) -> Engine:
     connect_args: dict[str, object] = {}
     if database_url.startswith("sqlite"):
         connect_args["check_same_thread"] = False
+        connect_args["timeout"] = 30.0
         if database_url.startswith("sqlite:///") and not database_url.startswith("sqlite:///:memory:"):
             db_file = Path(database_url.removeprefix("sqlite:///"))
             db_file.parent.mkdir(parents=True, exist_ok=True)

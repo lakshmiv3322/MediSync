@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import UTC, date, datetime, timedelta
 import math
+import threading
 
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
@@ -34,6 +35,7 @@ from app.services.risk_engine import (
 from app.services.scenario_service import get_active_scenario_state
 
 URGENCY_ORDER = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3}
+_PROCUREMENT_LOCK = threading.Lock()
 
 
 def compute_and_persist_procurement_plan(db: Session) -> ProcurementPlanOut:
@@ -88,125 +90,126 @@ def compute_and_persist_procurement_plan(db: Session) -> ProcurementPlanOut:
             if is_final_leg:
                 transfer_in_by_pair[(prop.to_facility_id, prop.medicine_id)] += prop.quantity
 
-    db.execute(delete(ProcurementRecommendation))
-    db.flush()
+    with _PROCUREMENT_LOCK:
+        db.execute(delete(ProcurementRecommendation))
+        db.flush()
 
-    now_utc = datetime.now(UTC).replace(tzinfo=None)
-    recommendations: list[ProcurementRecommendationOut] = []
-    rec_idx = 0
-    total_offset_transfers = 0
-    total_offset_incoming = 0
+        now_utc = datetime.now(UTC).replace(tzinfo=None)
+        recommendations: list[ProcurementRecommendationOut] = []
+        rec_idx = 0
+        total_offset_transfers = 0
+        total_offset_incoming = 0
 
-    for risk in risk_items:
-        fid, mid = risk.facility_id, risk.medicine_id
-        med = medicines[mid]
-        fac = facilities[fid]
-        mean_daily = risk.avg_daily_forecast
-        if mean_daily <= 0.01:
-            continue
+        for risk in risk_items:
+            fid, mid = risk.facility_id, risk.medicine_id
+            med = medicines[mid]
+            fac = facilities[fid]
+            mean_daily = risk.avg_daily_forecast
+            if mean_daily <= 0.01:
+                continue
 
-        fc = forecasts.get((fid, mid))
-        residual_std = fc.residual_std if fc else 0.10 * mean_daily
+            fc = forecasts.get((fid, mid))
+            residual_std = fc.residual_std if fc else 0.10 * mean_daily
 
-        service_level, _ = get_service_level_and_z(med.criticality_tier)
-        safety_stock = compute_statistical_safety_stock(
-            avg_daily_demand=mean_daily,
-            residual_std=residual_std,
-            lead_time_days=med.supplier_lead_time_days,
-            criticality_tier=med.criticality_tier,
-        )
-        rop = round(mean_daily * med.supplier_lead_time_days + safety_stock, 2)
-        target_stock = mean_daily * PROCUREMENT_TARGET_DAYS + safety_stock
-
-        incoming_qty = incoming_by_pair.get((fid, mid), 0)
-        trf_in = transfer_in_by_pair.get((fid, mid), 0)
-        trf_out = transfer_out_by_pair.get((fid, mid), 0)
-        effective_inv = max(0, risk.current_stock + incoming_qty + trf_in - trf_out)
-
-        effective_cover_days = effective_inv / mean_daily
-        days_until_rop = (effective_inv - rop) / mean_daily
-
-        # Trigger recommendation if already at/below ROP OR expected to hit ROP within 14 days
-        if effective_inv <= rop:
-            order_date = reference_date
-            qty_needed = max(1, int(math.ceil(target_stock - effective_inv)))
-            if effective_cover_days < med.supplier_lead_time_days:
-                urgency = "Critical"
-            elif effective_cover_days <= med.supplier_lead_time_days + 3.0:
-                urgency = "High"
-            else:
-                urgency = "Medium"
-            reason = (
-                f"Effective inventory ({effective_inv} = {risk.current_stock} on-hand "
-                f"+ {incoming_qty} incoming + {trf_in} planned transfer-in - {trf_out} transfer-out) "
-                f"is at/below ROP ({rop:.1f}). Order today to cover {PROCUREMENT_TARGET_DAYS}d target."
-            )
-        elif days_until_rop <= 14.0:
-            days_ahead = max(1, int(math.ceil(days_until_rop)))
-            order_date = reference_date + timedelta(days=days_ahead)
-            qty_needed = max(1, int(math.ceil(target_stock - rop)))
-            urgency = "Low"
-            reason = (
-                f"Effective inventory ({effective_inv}) includes {trf_in} transfer-in and "
-                f"{incoming_qty} incoming units; projected to cross ROP ({rop:.1f}) in ~{days_ahead} days."
-            )
-        else:
-            continue
-
-        rec_idx += 1
-        rec_id = f"PRC-{rec_idx:04d}"
-        est_cost = round(qty_needed * med.unit_cost, 2)
-        total_offset_transfers += trf_in
-        total_offset_incoming += incoming_qty
-
-        db.add(
-            ProcurementRecommendation(
-                id=rec_id,
-                facility_id=fid,
-                medicine_id=mid,
-                current_stock=risk.current_stock,
-                incoming_orders_qty=incoming_qty,
-                planned_transfer_in_qty=trf_in,
-                planned_transfer_out_qty=trf_out,
-                effective_inventory=effective_inv,
-                reorder_point=rop,
-                safety_stock=safety_stock,
-                service_level=service_level,
-                recommended_order_date=order_date,
-                recommended_qty=qty_needed,
-                estimated_cost=est_cost,
-                urgency=urgency,
-                reason=reason,
-                created_at=now_utc,
-            )
-        )
-        recommendations.append(
-            ProcurementRecommendationOut(
-                id=rec_id,
-                facility_id=fid,
-                facility_name=fac.name,
-                medicine_id=mid,
-                medicine_name=med.name,
+            service_level, _ = get_service_level_and_z(med.criticality_tier)
+            safety_stock = compute_statistical_safety_stock(
+                avg_daily_demand=mean_daily,
+                residual_std=residual_std,
+                lead_time_days=med.supplier_lead_time_days,
                 criticality_tier=med.criticality_tier,
-                supplier_lead_time_days=med.supplier_lead_time_days,
-                unit_cost=med.unit_cost,
-                current_stock=risk.current_stock,
-                incoming_orders_qty=incoming_qty,
-                planned_transfer_in_qty=trf_in,
-                planned_transfer_out_qty=trf_out,
-                effective_inventory=effective_inv,
-                reorder_point=rop,
-                safety_stock=safety_stock,
-                service_level=service_level,
-                recommended_order_date=order_date,
-                recommended_qty=qty_needed,
-                estimated_cost=est_cost,
-                urgency=urgency,
-                reason=reason,
             )
-        )
+            rop = round(mean_daily * med.supplier_lead_time_days + safety_stock, 2)
+            target_stock = mean_daily * PROCUREMENT_TARGET_DAYS + safety_stock
 
-    db.commit()
+            incoming_qty = incoming_by_pair.get((fid, mid), 0)
+            trf_in = transfer_in_by_pair.get((fid, mid), 0)
+            trf_out = transfer_out_by_pair.get((fid, mid), 0)
+            effective_inv = max(0, risk.current_stock + incoming_qty + trf_in - trf_out)
+
+            effective_cover_days = effective_inv / mean_daily
+            days_until_rop = (effective_inv - rop) / mean_daily
+
+            # Trigger recommendation if already at/below ROP OR expected to hit ROP within 14 days
+            if effective_inv <= rop:
+                order_date = reference_date
+                qty_needed = max(1, int(math.ceil(target_stock - effective_inv)))
+                if effective_cover_days < med.supplier_lead_time_days:
+                    urgency = "Critical"
+                elif effective_cover_days <= med.supplier_lead_time_days + 3.0:
+                    urgency = "High"
+                else:
+                    urgency = "Medium"
+                reason = (
+                    f"Effective inventory ({effective_inv} = {risk.current_stock} on-hand "
+                    f"+ {incoming_qty} incoming + {trf_in} planned transfer-in - {trf_out} transfer-out) "
+                    f"is at/below ROP ({rop:.1f}). Order today to cover {PROCUREMENT_TARGET_DAYS}d target."
+                )
+            elif days_until_rop <= 14.0:
+                days_ahead = max(1, int(math.ceil(days_until_rop)))
+                order_date = reference_date + timedelta(days=days_ahead)
+                qty_needed = max(1, int(math.ceil(target_stock - rop)))
+                urgency = "Low"
+                reason = (
+                    f"Effective inventory ({effective_inv}) includes {trf_in} transfer-in and "
+                    f"{incoming_qty} incoming units; projected to cross ROP ({rop:.1f}) in ~{days_ahead} days."
+                )
+            else:
+                continue
+
+            rec_idx += 1
+            rec_id = f"PRC-{rec_idx:04d}"
+            est_cost = round(qty_needed * med.unit_cost, 2)
+            total_offset_transfers += trf_in
+            total_offset_incoming += incoming_qty
+
+            db.add(
+                ProcurementRecommendation(
+                    id=rec_id,
+                    facility_id=fid,
+                    medicine_id=mid,
+                    current_stock=risk.current_stock,
+                    incoming_orders_qty=incoming_qty,
+                    planned_transfer_in_qty=trf_in,
+                    planned_transfer_out_qty=trf_out,
+                    effective_inventory=effective_inv,
+                    reorder_point=rop,
+                    safety_stock=safety_stock,
+                    service_level=service_level,
+                    recommended_order_date=order_date,
+                    recommended_qty=qty_needed,
+                    estimated_cost=est_cost,
+                    urgency=urgency,
+                    reason=reason,
+                    created_at=now_utc,
+                )
+            )
+            recommendations.append(
+                ProcurementRecommendationOut(
+                    id=rec_id,
+                    facility_id=fid,
+                    facility_name=fac.name,
+                    medicine_id=mid,
+                    medicine_name=med.name,
+                    criticality_tier=med.criticality_tier,
+                    supplier_lead_time_days=med.supplier_lead_time_days,
+                    unit_cost=med.unit_cost,
+                    current_stock=risk.current_stock,
+                    incoming_orders_qty=incoming_qty,
+                    planned_transfer_in_qty=trf_in,
+                    planned_transfer_out_qty=trf_out,
+                    effective_inventory=effective_inv,
+                    reorder_point=rop,
+                    safety_stock=safety_stock,
+                    service_level=service_level,
+                    recommended_order_date=order_date,
+                    recommended_qty=qty_needed,
+                    estimated_cost=est_cost,
+                    urgency=urgency,
+                    reason=reason,
+                )
+            )
+
+        db.commit()
 
     recommendations.sort(
         key=lambda r: (
