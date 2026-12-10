@@ -170,3 +170,89 @@ class TransportRoute(Base):
     vehicle_capacity_units: Mapped[int] = mapped_column(Integer, nullable=False)
     cold_chain_vehicle: Mapped[bool] = mapped_column(Boolean, nullable=False)
     transport_cost_per_unit: Mapped[float] = mapped_column(Float, nullable=False)
+
+
+class TransferProposal(Base):
+    """Recommended or acted-upon inter-facility stock transfer proposal."""
+
+    __tablename__ = "transfer_proposals"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    from_facility_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("facilities.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    to_facility_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("facilities.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    medicine_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("medicines.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    batches_json: Mapped[str] = mapped_column(Text, nullable=False)
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    transit_time_hours: Mapped[float] = mapped_column(Float, nullable=False)
+    cost: Mapped[float] = mapped_column(Float, nullable=False)
+    expected_stockout_avoided_days: Mapped[float] = mapped_column(Float, nullable=False)
+    expected_stockout_avoided_units: Mapped[float] = mapped_column(Float, nullable=False)
+    expiry_waste_avoided: Mapped[float] = mapped_column(Float, nullable=False)
+    expiry_value_avoided: Mapped[float] = mapped_column(Float, nullable=False)
+    hop_group_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    hop_sequence: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="Pending", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    reasoning_json: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class ProcurementRecommendation(Base):
+    """Reorder-point procurement recommendation net of incoming orders and transfers."""
+
+    __tablename__ = "procurement_recommendations"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    facility_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("facilities.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    medicine_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("medicines.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    current_stock: Mapped[int] = mapped_column(Integer, nullable=False)
+    incoming_orders_qty: Mapped[int] = mapped_column(Integer, nullable=False)
+    planned_transfer_in_qty: Mapped[int] = mapped_column(Integer, nullable=False)
+    planned_transfer_out_qty: Mapped[int] = mapped_column(Integer, nullable=False)
+    effective_inventory: Mapped[int] = mapped_column(Integer, nullable=False)
+    reorder_point: Mapped[float] = mapped_column(Float, nullable=False)
+    safety_stock: Mapped[float] = mapped_column(Float, nullable=False)
+    service_level: Mapped[float] = mapped_column(Float, nullable=False)
+    recommended_order_date: Mapped[date] = mapped_column(Date, nullable=False)
+    recommended_qty: Mapped[int] = mapped_column(Integer, nullable=False)
+    estimated_cost: Mapped[float] = mapped_column(Float, nullable=False)
+    urgency: Mapped[str] = mapped_column(String(24), nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class OptimizationRun(Base):
+    """Stores metadata and infeasible shortage diagnostics for the latest optimizer run."""
+
+    __tablename__ = "optimization_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    scenario_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    infeasible_cases_json: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class AuditLog(Base):
+    """Immutable audit log tracking scenario loads, proposal generation, and human actions."""
+
+    __tablename__ = "audit_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    timestamp: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
+    actor: Mapped[str] = mapped_column(String(64), nullable=False)
+    action: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    entity_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    entity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    previous_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    new_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    details_json: Mapped[str] = mapped_column(Text, nullable=False)

@@ -3,7 +3,7 @@
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from app.api.routes import router as api_router
 from app.core.config import PROJECT_ROOT, settings
 from app.core.database import SessionLocal, init_db
+from app.core.errors import register_exception_handlers
 from app.services.scenario_service import bootstrap_default_scenario
 
 FRONTEND_DIST_DIR = PROJECT_ROOT / "frontend" / "dist"
@@ -34,16 +35,27 @@ def create_app() -> FastAPI:
             "stockout prediction, expiry tracking, constrained redistribution, "
             "and procurement planning."
         ),
-        version="0.1.0",
+        version=settings.app_version,
         lifespan=lifespan,
     )
 
+    register_exception_handlers(application)
+
+    cors_origins = settings.cors_origins_list
+    allow_wildcard = "*" in cors_origins
     application.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_origins=["*"] if allow_wildcard else cors_origins,
+        allow_credentials=(False if allow_wildcard else settings.cors_allow_credentials),
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Content-Type", "Authorization", "X-Requested-With"],
+        expose_headers=[
+            "Retry-After",
+            "X-RateLimit-Limit",
+            "X-RateLimit-Remaining",
+            "X-RateLimit-Reset",
+            "Content-Disposition",
+        ],
     )
 
     application.include_router(api_router, prefix="/api")
@@ -57,15 +69,33 @@ def create_app() -> FastAPI:
                 name="frontend-assets",
             )
 
+        dist_root = FRONTEND_DIST_DIR.resolve()
+        index_html = dist_root / "index.html"
+
         @application.get("/", include_in_schema=False)
-        def serve_spa() -> FileResponse:
-            return FileResponse(str(FRONTEND_DIST_DIR / "index.html"))
+        def serve_spa_root() -> FileResponse:
+            return FileResponse(str(index_html))
+
+        @application.get("/{full_path:path}", include_in_schema=False)
+        def serve_spa_fallback(full_path: str) -> FileResponse:
+            if (
+                full_path == "api"
+                or full_path.startswith("api/")
+                or full_path in {"docs", "redoc", "openapi.json"}
+            ):
+                raise HTTPException(status_code=404, detail="Endpoint not found.")
+
+            candidate = (dist_root / full_path).resolve()
+            if candidate.is_relative_to(dist_root) and candidate.is_file():
+                return FileResponse(str(candidate))
+            return FileResponse(str(index_html))
     else:
 
         @application.get("/", tags=["System"])
         def root() -> dict[str, str]:
             return {
                 "service": settings.app_name,
+                "version": settings.app_version,
                 "status": "running",
                 "docs": "/docs",
                 "health": "/api/health",

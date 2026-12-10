@@ -1,0 +1,32 @@
+# Render Blueprint for one-click Docker deployment of MediSync
+services:
+  - type: web
+    name: medisync
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: APP_NAME
+        value: MediSync
+      - key: APP_ENV
+        value: production
+      - key: DEFAULT_SCENARIO
+        value: full_network
+      - key: SIMULATION_SEED
+        value: "42"
+      - key: CORS_ORIGINS
+        value: "*"
+      - key: CORS_ALLOW_CREDENTIALS
+        value: "false"
+      - key: LLM_RATE_LIMIT_ENABLED
+        value: "true"
+      - key: LLM_RATE_LIMIT_REQUESTS
+        value: "30"
+      - key: LLM_RATE_LIMIT_WINDOW_SECONDS
+        value: "60"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash

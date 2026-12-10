@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, select
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.database import get_db
+from app.core.rate_limit import limit_llm_requests
 from app.data.generator import SCENARIO_CATALOG
 from app.models.db_models import (
     DailyConsumption,
@@ -21,15 +22,52 @@ from app.models.db_models import (
     TransportRoute,
 )
 from app.models.schemas import (
+    AskRequest,
+    AskResponseOut,
+    AuditLogOut,
+    BacktestResultOut,
+    DepletionPointOut,
+    ExpiryRiskOut,
+    ExplanationOut,
     FacilityOut,
+    ForecastPointOut,
     HealthOut,
+    HistoryPointOut,
     IncomingOrderOut,
     InventoryBatchOut,
     InventoryPositionOut,
     MedicineOut,
+    NetworkSummaryOut,
+    ProcurementPlanOut,
+    ProposalActionRequest,
+    ProposalModifyRequest,
+    ProposalPlanOut,
     ScenarioLoadResponse,
     ScenarioOut,
+    SimulateRequest,
+    SimulationResultOut,
+    StockoutRiskDetailOut,
+    StockoutRiskOut,
+    TransferProposalOut,
     TransportRouteOut,
+)
+from app.services.backtest import run_backtest_90d
+from app.services.explainer import explain_proposal, explain_risk
+from app.services.nl_query import answer_natural_language_query
+from app.services.optimizer import generate_and_persist_proposals
+from app.services.pdf_generator import generate_proposal_pdf
+from app.services.procurement import compute_and_persist_procurement_plan
+from app.services.proposal_workflow import (
+    ProposalWorkflowError,
+    approve_proposal,
+    get_proposal_plan,
+    list_audit_logs,
+    modify_proposal,
+    reject_proposal,
+)
+from app.services.risk_engine import (
+    compute_network_intelligence,
+    compute_pair_intelligence,
 )
 from app.services.scenario_service import (
     ensure_scenario_catalog,
@@ -37,6 +75,7 @@ from app.services.scenario_service import (
     get_current_counts,
     load_scenario,
 )
+from app.services.simulator import run_what_if_simulation
 
 router = APIRouter()
 
@@ -48,14 +87,49 @@ def _active_reference_date(db: Session):
     return active.reference_date if active else settings.reference_date
 
 
+VALID_PROPOSAL_STATUSES = {
+    "pending": "Pending",
+    "approved": "Approved",
+    "rejected": "Rejected",
+    "modified": "Modified",
+}
+
+
+def _clean_identifier(value: str, label: str) -> str:
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > 64:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid {label}: expected 1..64 non-whitespace characters.",
+        )
+    return cleaned
+
+
 @router.get("/health", response_model=HealthOut, tags=["System"])
 def health_check(db: Session = Depends(get_db)) -> HealthOut:
-    """Return service health, active scenario, and database row counts."""
+    """Return service health, DB connectivity, LLM/rate-limit status, and active scenario counts."""
+    try:
+        db.execute(text("SELECT 1"))
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Database connectivity check failed.",
+        ) from exc
+
     ensure_scenario_catalog(db)
     active = get_active_scenario_state(db)
     return HealthOut(
         status="ok",
         app_name=settings.app_name,
+        version=settings.app_version,
+        environment=settings.app_env,
+        database_ok=True,
+        gemini_configured=bool(settings.gemini_api_key and settings.gemini_api_key.strip()),
+        rate_limit={
+            "enabled": settings.llm_rate_limit_enabled,
+            "requests": settings.llm_rate_limit_requests,
+            "window_seconds": settings.llm_rate_limit_window_seconds,
+        },
         active_scenario=active.name if active else None,
         reference_date=active.reference_date if active else settings.reference_date,
         counts=get_current_counts(db),
@@ -155,7 +229,7 @@ def list_inventory_batches(
     facility_id: str | None = Query(default=None, description="Filter by facility ID"),
     medicine_id: str | None = Query(default=None, description="Filter by medicine ID"),
     expiring_within_days: int | None = Query(
-        default=None, ge=0, description="Only return batches expiring within N days"
+        default=None, ge=0, le=3650, description="Only return batches expiring within N days"
     ),
     db: Session = Depends(get_db),
 ) -> list[InventoryBatchOut]:
@@ -315,7 +389,12 @@ def list_scenarios(db: Session = Depends(get_db)) -> list[ScenarioOut]:
 )
 def load_scenario_endpoint(
     name: str,
-    seed: int | None = Query(default=None, description="Optional override seed (default 42)"),
+    seed: int | None = Query(
+        default=None,
+        ge=0,
+        le=2_147_483_647,
+        description="Optional override seed (default 42)",
+    ),
     db: Session = Depends(get_db),
 ) -> ScenarioLoadResponse:
     """Deterministically generate and persist the requested scenario in SQLite."""
@@ -325,3 +404,431 @@ def load_scenario_endpoint(
             detail=f"Unknown scenario '{name}'. Available scenarios: {sorted(SCENARIO_CATALOG)}",
         )
     return load_scenario(db=db, scenario_name=name, seed=seed)
+
+
+VALID_RISK_LEVELS = {"critical": "Critical", "high": "High", "medium": "Medium", "low": "Low"}
+VALID_EXPIRY_CLASSES = {
+    "safe": "Safe",
+    "watch": "Watch",
+    "at-risk": "At-Risk",
+    "will-expire": "Will-Expire",
+}
+
+
+@router.get("/risk", response_model=list[StockoutRiskOut], tags=["Intelligence"])
+def get_stockout_risks(
+    facility: str | None = Query(default=None, description="Filter by facility ID"),
+    medicine: str | None = Query(default=None, description="Filter by medicine ID"),
+    level: str | None = Query(
+        default=None, description="Filter by risk level: Critical, High, Medium, Low"
+    ),
+    db: Session = Depends(get_db),
+) -> list[StockoutRiskOut]:
+    """Return predictive stockout risk assessments across the active network."""
+    normalized_level: str | None = None
+    if level is not None:
+        normalized_level = VALID_RISK_LEVELS.get(level.strip().lower())
+        if normalized_level is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid risk level. Expected one of: Critical, High, Medium, Low",
+            )
+
+    _, risk_items, _ = compute_network_intelligence(db)
+    filtered = [
+        item
+        for item in risk_items
+        if (facility is None or item.facility_id == facility)
+        and (medicine is None or item.medicine_id == medicine)
+        and (normalized_level is None or item.risk_level == normalized_level)
+    ]
+    return [StockoutRiskOut.model_validate(item) for item in filtered]
+
+
+@router.get(
+    "/risk/{facility}/{medicine}",
+    response_model=StockoutRiskDetailOut,
+    tags=["Intelligence"],
+)
+def get_pair_stockout_detail(
+    facility: str,
+    medicine: str,
+    db: Session = Depends(get_db),
+) -> StockoutRiskDetailOut:
+    """Return detailed 30-day demand forecast, depletion curve, and batches for a pair."""
+    try:
+        intel = compute_pair_intelligence(db, facility_id=facility, medicine_id=medicine)
+    except KeyError:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Facility '{facility}' or medicine '{medicine}' not found in active scenario.",
+        )
+
+    return StockoutRiskDetailOut(
+        risk=StockoutRiskOut.model_validate(intel.assessment),
+        forecast_method=intel.forecast.method,
+        residual_std=intel.forecast.residual_std,
+        history_30d=[
+            HistoryPointOut(date=c_date, quantity=qty)
+            for c_date, qty in intel.history_30d
+        ],
+        forecast_series=[
+            ForecastPointOut(
+                date=p.forecast_date,
+                day_index=p.day_index,
+                mean=p.mean,
+                lower_80=p.lower_80,
+                upper_80=p.upper_80,
+            )
+            for p in intel.forecast.points
+        ],
+        depletion_curve=[
+            DepletionPointOut(
+                date=d.sim_date,
+                day_index=d.day_index,
+                opening_stock=d.opening_stock,
+                incoming_units=d.incoming_units,
+                expired_units=d.expired_units,
+                demand_expected=d.demand_expected,
+                closing_stock_expected=d.closing_stock_expected,
+                closing_stock_optimistic=d.closing_stock_optimistic,
+                closing_stock_pessimistic=d.closing_stock_pessimistic,
+                shortage_units=d.shortage_units,
+            )
+            for d in intel.depletion_curve
+        ],
+        batches=[ExpiryRiskOut.model_validate(b) for b in intel.batch_expiries],
+    )
+
+
+@router.get("/expiry", response_model=list[ExpiryRiskOut], tags=["Intelligence"])
+def get_expiry_intelligence(
+    facility: str | None = Query(default=None, description="Filter by facility ID"),
+    medicine: str | None = Query(default=None, description="Filter by medicine ID"),
+    classification: str | None = Query(
+        default=None,
+        description="Filter by expiry classification: Safe, Watch, At-Risk, Will-Expire",
+    ),
+    db: Session = Depends(get_db),
+) -> list[ExpiryRiskOut]:
+    """Return FEFO expiry wastage projections and recommended actions per batch."""
+    normalized_class: str | None = None
+    if classification is not None:
+        normalized_class = VALID_EXPIRY_CLASSES.get(classification.strip().lower())
+        if normalized_class is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid classification. Expected one of: Safe, Watch, At-Risk, Will-Expire",
+            )
+
+    _, _, expiry_items = compute_network_intelligence(db)
+    filtered = [
+        item
+        for item in expiry_items
+        if (facility is None or item.facility_id == facility)
+        and (medicine is None or item.medicine_id == medicine)
+        and (normalized_class is None or item.classification == normalized_class)
+    ]
+    return [ExpiryRiskOut.model_validate(item) for item in filtered]
+
+
+@router.get("/summary", response_model=NetworkSummaryOut, tags=["Intelligence"])
+def get_network_summary(db: Session = Depends(get_db)) -> NetworkSummaryOut:
+    """Return executive KPIs across stockouts and expiring stock."""
+    active = get_active_scenario_state(db)
+    ref_date, risk_items, expiry_items = compute_network_intelligence(db)
+
+    facility_count = db.scalar(select(func.count()).select_from(Facility)) or 0
+    medicine_count = db.scalar(select(func.count()).select_from(Medicine)) or 0
+
+    total_stock_units = sum(e.quantity for e in expiry_items)
+    total_stock_value = round(sum(e.quantity * e.unit_cost for e in expiry_items), 2)
+
+    critical_count = sum(1 for r in risk_items if r.risk_level == "Critical")
+    high_count = sum(1 for r in risk_items if r.risk_level == "High")
+    medium_count = sum(1 for r in risk_items if r.risk_level == "Medium")
+    low_count = sum(1 for r in risk_items if r.risk_level == "Low")
+    total_short_30d = round(sum(r.units_short_30d for r in risk_items), 2)
+
+    expiring_classes = {"At-Risk", "Will-Expire"}
+    units_at_risk = round(
+        sum(e.projected_wastage_units for e in expiry_items if e.classification in expiring_classes),
+        2,
+    )
+    value_at_risk = round(
+        sum(e.value_at_risk for e in expiry_items if e.classification in expiring_classes),
+        2,
+    )
+    will_expire_count = sum(1 for e in expiry_items if e.classification == "Will-Expire")
+    at_risk_count = sum(1 for e in expiry_items if e.classification == "At-Risk")
+    watch_count = sum(1 for e in expiry_items if e.classification == "Watch")
+
+    return NetworkSummaryOut(
+        active_scenario=active.name if active else None,
+        reference_date=ref_date,
+        total_facilities=int(facility_count),
+        total_medicines=int(medicine_count),
+        total_stock_units=int(total_stock_units),
+        total_stock_value=total_stock_value,
+        critical_stockouts=critical_count,
+        high_risk_stockouts=high_count,
+        medium_risk_stockouts=medium_count,
+        low_risk_pairs=low_count,
+        total_units_short_30d=total_short_30d,
+        units_at_risk=units_at_risk,
+        value_of_expiring_stock=value_at_risk,
+        expiring_batches_count=will_expire_count + at_risk_count,
+        will_expire_batches_count=will_expire_count,
+        at_risk_batches_count=at_risk_count,
+        watch_batches_count=watch_count,
+        top_critical_risks=[StockoutRiskOut.model_validate(r) for r in risk_items[:5]],
+        top_expiry_risks=[
+            ExpiryRiskOut.model_validate(e)
+            for e in expiry_items
+            if e.classification in expiring_classes
+        ][:5],
+    )
+
+
+@router.get("/proposals", response_model=ProposalPlanOut, tags=["Optimization & Workflow"])
+def get_proposals(
+    status: str | None = Query(default=None, description="Filter by Pending, Approved, Rejected, Modified"),
+    facility: str | None = Query(default=None, description="Filter by origin or destination facility ID"),
+    medicine: str | None = Query(default=None, description="Filter by medicine ID"),
+    db: Session = Depends(get_db),
+) -> ProposalPlanOut:
+    """Return OR-Tools transfer proposals, infeasible shortage cases, and summary metrics."""
+    normalized_status: str | None = None
+    if status is not None:
+        normalized_status = VALID_PROPOSAL_STATUSES.get(status.strip().lower())
+        if normalized_status is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid proposal status. Expected one of: Pending, Approved, Rejected, Modified",
+            )
+    return get_proposal_plan(
+        db=db,
+        status_filter=normalized_status,
+        facility_filter=facility,
+        medicine_filter=medicine,
+    )
+
+
+@router.post("/proposals/generate", response_model=ProposalPlanOut, tags=["Optimization & Workflow"])
+def regenerate_proposals(
+    db: Session = Depends(get_db),
+) -> ProposalPlanOut:
+    """Re-run the constrained OR-Tools redistribution optimizer on current inventory."""
+    generate_and_persist_proposals(db, reset_existing=True, actor="manual_trigger")
+    return get_proposal_plan(db=db)
+
+
+@router.post(
+    "/proposals/{proposal_id}/approve",
+    response_model=TransferProposalOut,
+    tags=["Optimization & Workflow"],
+)
+def approve_transfer_proposal(
+    proposal_id: str,
+    payload: ProposalActionRequest | None = Body(default=None),
+    db: Session = Depends(get_db),
+) -> TransferProposalOut:
+    """Approve a transfer proposal, re-validate constraints, and execute inventory move."""
+    actor = payload.actor if payload else "authorized_ops_officer"
+    reason = payload.reason if payload else None
+    try:
+        return approve_proposal(db=db, proposal_id=proposal_id, actor=actor, reason=reason)
+    except ProposalWorkflowError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+
+@router.post(
+    "/proposals/{proposal_id}/reject",
+    response_model=TransferProposalOut,
+    tags=["Optimization & Workflow"],
+)
+def reject_transfer_proposal(
+    proposal_id: str,
+    payload: ProposalActionRequest | None = Body(default=None),
+    db: Session = Depends(get_db),
+) -> TransferProposalOut:
+    """Reject a pending or modified transfer proposal and record an audit log entry."""
+    actor = payload.actor if payload else "authorized_ops_officer"
+    reason = payload.reason if payload else None
+    try:
+        return reject_proposal(db=db, proposal_id=proposal_id, actor=actor, reason=reason)
+    except ProposalWorkflowError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+
+@router.post(
+    "/proposals/{proposal_id}/modify",
+    response_model=TransferProposalOut,
+    tags=["Optimization & Workflow"],
+)
+def modify_transfer_proposal(
+    proposal_id: str,
+    payload: ProposalModifyRequest,
+    db: Session = Depends(get_db),
+) -> TransferProposalOut:
+    """Edit proposal quantity and re-validate donor safety, FEFO expiry, and capacity constraints."""
+    try:
+        return modify_proposal(
+            db=db,
+            proposal_id=proposal_id,
+            new_quantity=payload.quantity,
+            actor=payload.actor,
+            reason=payload.reason,
+        )
+    except ProposalWorkflowError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+
+@router.get("/procurement", response_model=ProcurementPlanOut, tags=["Optimization & Workflow"])
+def get_procurement_plan(db: Session = Depends(get_db)) -> ProcurementPlanOut:
+    """Compute reorder-point procurement recommendations net of incoming orders and transfers."""
+    from app.services.proposal_workflow import ensure_proposals_generated
+
+    ensure_proposals_generated(db)
+    return compute_and_persist_procurement_plan(db)
+
+
+@router.get("/audit", response_model=list[AuditLogOut], tags=["Audit"])
+def get_audit_log(
+    limit: int = Query(default=100, ge=1, le=500),
+    db: Session = Depends(get_db),
+) -> list[AuditLogOut]:
+    """Return audit trail entries ordered newest-first."""
+    return list_audit_logs(db=db, limit=limit)
+
+
+@router.get(
+    "/explain/risk/{facility}/{medicine}",
+    response_model=ExplanationOut,
+    dependencies=[Depends(limit_llm_requests)],
+    tags=["AI Intelligence"],
+)
+def explain_stockout_risk(
+    facility: str,
+    medicine: str,
+    db: Session = Depends(get_db),
+) -> ExplanationOut:
+    """Explain why a facility-medicine risk occurs using grounded Gemini + guardrail fallback."""
+    clean_fac = _clean_identifier(facility, "facility")
+    clean_med = _clean_identifier(medicine, "medicine")
+    try:
+        return ExplanationOut.model_validate(explain_risk(db, clean_fac, clean_med))
+    except KeyError:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Facility '{clean_fac}' or medicine '{clean_med}' not found in active scenario.",
+        )
+
+
+@router.get(
+    "/explain/proposal/{proposal_id}",
+    response_model=ExplanationOut,
+    dependencies=[Depends(limit_llm_requests)],
+    tags=["AI Intelligence"],
+)
+def explain_transfer_proposal(
+    proposal_id: str,
+    db: Session = Depends(get_db),
+) -> ExplanationOut:
+    """Explain a transfer proposal, alternatives considered, and impact of inaction."""
+    clean_id = _clean_identifier(proposal_id, "proposal_id")
+    try:
+        return ExplanationOut.model_validate(explain_proposal(db, clean_id))
+    except KeyError:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Proposal '{clean_id}' not found in active scenario.",
+        )
+
+
+@router.post(
+    "/ask",
+    response_model=AskResponseOut,
+    dependencies=[Depends(limit_llm_requests)],
+    tags=["AI Intelligence"],
+)
+def ask_supply_intelligence(
+    payload: AskRequest,
+    db: Session = Depends(get_db),
+) -> AskResponseOut:
+    """Convert a natural-language question into a safe structured filter and grounded answer."""
+    return AskResponseOut.model_validate(
+        answer_natural_language_query(db=db, question=payload.question)
+    )
+
+
+@router.post("/simulate", response_model=SimulationResultOut, tags=["Differentiators"])
+def simulate_what_if(
+    payload: SimulateRequest,
+    db: Session = Depends(get_db),
+) -> SimulationResultOut:
+    """Run What-If overrides on an isolated clone without altering persisted database state."""
+    known_fac_ids = set(db.scalars(select(Facility.id)).all())
+    known_categories = set(db.scalars(select(Medicine.category)).all())
+
+    unknown_outages = [fid for fid in payload.outage_facility_ids if fid not in known_fac_ids]
+    if unknown_outages:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unknown facility ID(s) in outage_facility_ids: {', '.join(unknown_outages)}",
+        )
+
+    unknown_fac_mults = [fid for fid in payload.facility_multipliers if fid not in known_fac_ids]
+    if unknown_fac_mults:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unknown facility ID(s) in facility_multipliers: {', '.join(unknown_fac_mults)}",
+        )
+
+    unknown_cats = [cat for cat in payload.category_multipliers if cat not in known_categories]
+    if unknown_cats:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unknown medicine category(s) in category_multipliers: {', '.join(unknown_cats)}",
+        )
+
+    return SimulationResultOut.model_validate(
+        run_what_if_simulation(
+            db=db,
+            demand_multiplier=payload.demand_multiplier,
+            category_multipliers=payload.category_multipliers,
+            facility_multipliers=payload.facility_multipliers,
+            supplier_delay_days=payload.supplier_delay_days,
+            outage_facility_ids=payload.outage_facility_ids,
+            expiry_shift_days=payload.expiry_shift_days,
+        )
+    )
+
+
+@router.get("/backtest", response_model=BacktestResultOut, tags=["Differentiators"])
+def get_backtest_comparison(db: Session = Depends(get_db)) -> BacktestResultOut:
+    """Replay the last 90 days of simulated history: Reactive Baseline vs MediSync."""
+    return BacktestResultOut.model_validate(run_backtest_90d(db=db))
+
+
+@router.get("/proposals/{proposal_id}/pdf", tags=["Optimization & Workflow"])
+def download_proposal_pdf(
+    proposal_id: str,
+    db: Session = Depends(get_db),
+) -> Response:
+    """Generate and download a ReportLab PDF transfer order for a proposal."""
+    try:
+        pdf_bytes = generate_proposal_pdf(db=db, proposal_id=proposal_id)
+    except KeyError:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Proposal '{proposal_id}' not found in active scenario.",
+        )
+
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="transfer-order-{proposal_id}.pdf"'
+        },
+    )

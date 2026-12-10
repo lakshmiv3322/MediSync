@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+import json
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
@@ -14,12 +15,16 @@ from app.data.generator import (
     generate_scenario_dataset,
 )
 from app.models.db_models import (
+    AuditLog,
     DailyConsumption,
     Facility,
     IncomingOrder,
     InventoryBatch,
     Medicine,
+    OptimizationRun,
+    ProcurementRecommendation,
     ScenarioState,
+    TransferProposal,
     TransportRoute,
 )
 from app.models.schemas import ScenarioCounts, ScenarioLoadResponse
@@ -89,6 +94,10 @@ def load_scenario(
     )
 
     # Clear child tables before parent tables to respect SQLite foreign keys
+    db.execute(delete(AuditLog))
+    db.execute(delete(OptimizationRun))
+    db.execute(delete(ProcurementRecommendation))
+    db.execute(delete(TransferProposal))
     db.execute(delete(DailyConsumption))
     db.execute(delete(InventoryBatch))
     db.execute(delete(IncomingOrder))
@@ -120,7 +129,28 @@ def load_scenario(
         else:
             state.is_active = False
 
+    db.add(
+        AuditLog(
+            timestamp=now_utc,
+            actor="system",
+            action="SCENARIO_LOADED",
+            entity_type="Scenario",
+            entity_id=scenario_name,
+            previous_status=None,
+            new_status="active",
+            details_json=json.dumps({"seed": effective_seed}),
+        )
+    )
+
     db.commit()
+
+    from app.services.backtest import clear_backtest_cache
+    from app.services.explainer import clear_explanation_cache
+    from app.services.risk_engine import clear_forecast_cache
+
+    clear_forecast_cache()
+    clear_explanation_cache()
+    clear_backtest_cache()
 
     counts = ScenarioCounts(
         facilities=len(dataset.facilities),

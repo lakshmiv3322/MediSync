@@ -59,7 +59,7 @@ SCENARIO_CATALOG: dict[str, ScenarioSpec] = {
         ),
         expected_facilities=8,
         expected_medicines=15,
-        vehicle_default_capacity=250,
+        vehicle_default_capacity=400,
     ),
 }
 
@@ -478,7 +478,7 @@ def generate_full_network(
             "region": "Pune District, Maharashtra",
             "latitude": 18.5204,
             "longitude": 73.8567,
-            "storage_capacity": 5000,
+            "storage_capacity": 8500,
             "cold_chain_capable": True,
         },
         {
@@ -488,7 +488,7 @@ def generate_full_network(
             "region": "Pune District, Maharashtra",
             "latitude": 18.5626,
             "longitude": 73.9140,
-            "storage_capacity": 12000,
+            "storage_capacity": 14000,
             "cold_chain_capable": True,
         },
         {
@@ -498,7 +498,7 @@ def generate_full_network(
             "region": "Pune District, Maharashtra",
             "latitude": 18.1517,
             "longitude": 74.5767,
-            "storage_capacity": 3200,
+            "storage_capacity": 8000,
             "cold_chain_capable": True,
         },
         {
@@ -508,7 +508,7 @@ def generate_full_network(
             "region": "Pune District, Maharashtra",
             "latitude": 18.8260,
             "longitude": 74.3740,
-            "storage_capacity": 2800,
+            "storage_capacity": 6500,
             "cold_chain_capable": True,
         },
         {
@@ -518,7 +518,7 @@ def generate_full_network(
             "region": "Pune District, Maharashtra",
             "latitude": 19.2089,
             "longitude": 73.8744,
-            "storage_capacity": 1600,
+            "storage_capacity": 3500,
             "cold_chain_capable": True,
         },
         {
@@ -528,7 +528,7 @@ def generate_full_network(
             "region": "Pune District, Maharashtra",
             "latitude": 18.5011,
             "longitude": 73.5130,
-            "storage_capacity": 1200,
+            "storage_capacity": 2500,
             "cold_chain_capable": False,
         },
         {
@@ -538,7 +538,7 @@ def generate_full_network(
             "region": "Pune District, Maharashtra",
             "latitude": 18.4650,
             "longitude": 74.5789,
-            "storage_capacity": 1400,
+            "storage_capacity": 2400,
             "cold_chain_capable": False,
         },
         {
@@ -548,7 +548,7 @@ def generate_full_network(
             "region": "Pune District, Maharashtra",
             "latitude": 18.1528,
             "longitude": 73.8419,
-            "storage_capacity": 2400,
+            "storage_capacity": 5000,
             "cold_chain_capable": True,
         },
     ]
